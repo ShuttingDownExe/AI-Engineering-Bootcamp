@@ -68,8 +68,8 @@ const ChatPage = ({sessionId}) => {
   const sendPrompt = async () => {
     if (!prompt.trim() || isLoading) return
 
-    if (uploads.some(upload => upload.status === 'uploading')){
-      setError('Wait for uploads to finish before sending')
+    if (uploads.some(upload => ['uploading', 'processing'].includes(upload.status))){
+      setError('Wait for uploads and processing to finish before sending')
       return
     }
 
@@ -195,27 +195,52 @@ const ChatPage = ({sessionId}) => {
       localId: crypto.randomUUID(),
       name: file.name,
       status: 'uploading',
+      progress: 0,
       file,
     }))
 
     setUploads(previous => [
       ...previous,
-      ...entries.map((({ localId, name, status}) => ({
+      ...entries.map((({ localId, name, status, progress}) => ({
         localId,
         name,
-        status
+        status,
+        progress
       })))
     ])
 
     await Promise.allSettled(
       entries.map(async ({localId, file}) => {
         try {
-          const uploaded = await NetworkService.uploadFile(file)
+          const uploaded = await NetworkService.uploadFile(file, progress => {
+            setUploads(previous =>
+              previous.map(item =>
+                item.localId === localId ? {...item, progress} : item
+              )
+            )
+          })
 
-          setUploads(previous => 
-          previous.map(item => 
-            item.localId === localId 
-            ? {...item, status: 'uploaded', fileId: uploaded.id} : item
+          setUploads(previous =>
+            previous.map(item =>
+              item.localId === localId
+                ? {...item, status: 'processing', progress: 100, fileId: uploaded.id}
+                : item
+            )
+          )
+
+          let uploadStatus = uploaded
+          while (['uploading', 'processing'].includes(uploadStatus.status)) {
+            await new Promise(resolve => setTimeout(resolve, 1000))
+            uploadStatus = await NetworkService.getUpload(uploaded.id)
+          }
+
+          if (uploadStatus.status !== 'ready') {
+            throw new Error(uploadStatus.error || 'File processing failed')
+          }
+
+          setUploads(previous =>
+            previous.map(item =>
+              item.localId === localId ? {...item, status: 'uploaded'} : item
             )
           )
         } catch (error) {
@@ -257,6 +282,7 @@ const ChatPage = ({sessionId}) => {
           uploads.map(upload => (
             <div key={upload.localId}>
               {upload.name}: {upload.status}
+              {upload.status === 'uploading' && ` (${upload.progress}%)`}
               {upload.error && `- ${upload.error}`}
             </div>
           ))

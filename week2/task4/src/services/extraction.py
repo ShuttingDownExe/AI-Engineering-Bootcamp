@@ -1,17 +1,24 @@
+import os
 import re
 from pathlib import Path
 from pypdf import PdfReader
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.storage.blob import ContentSettings
+from azure.storage.blob.aio import BlobServiceClient
+
+from io import BytesIO
+
+uploads_path = Path(__file__).parent.parent / "uploads"
 
 def extract_pages(file_path: Path) -> list[dict]:
-    reader = PdfReader(file_path)
-
-    return [
-        {
-            "page": page_number,
-            "text": page.extract_text() or ""
-        }
-        for page_number, page in enumerate(reader.pages, start=1)
-    ]
+    with file_path.open("rb") as pdf_file:
+        reader = PdfReader(pdf_file)
+        return [
+            {
+                "page": page_number,
+                "text": page.extract_text() or ""
+            } for page_number, page in enumerate(reader.pages, start=1)
+        ]   
 
 
 def split_sentences(text: str) -> list[str]:
