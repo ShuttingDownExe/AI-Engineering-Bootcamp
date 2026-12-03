@@ -1,46 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CERT_DIR="${1:-./.certs}"
-CERT_FILE="$CERT_DIR/127.0.0.1.pem"
-KEY_FILE="$CERT_DIR/127.0.0.1-key.pem"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WEEK2_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+CERT_DIR="$SCRIPT_DIR/certs"
+CERT_FILE="$CERT_DIR/cert.pem"
+KEY_FILE="$CERT_DIR/key.pem"
+API_CA_FILE="$WEEK2_DIR/task4/rootCA.pem"
 
-echo "==> 1. Checking mkcert..."
+echo "==> Checking mkcert..."
 if ! command -v mkcert >/dev/null 2>&1; then
     if command -v brew >/dev/null 2>&1; then
         brew install mkcert
     else
-        echo "Error: mkcert not found and Homebrew is unavailable." >&2
+        echo "Error: mkcert is not installed. Install mkcert, then run this script again." >&2
         exit 1
     fi
 fi
 
-echo "==> 2. Installing local root CA into system trust store..."
+echo "==> Installing mkcert's local CA into this system's trust store..."
 mkcert -install
 
-echo "==> 3. Generating local TLS certificate and key in $CERT_DIR..."
+echo "==> Generating Azurite TLS certificate and key..."
 mkdir -p "$CERT_DIR"
-mkcert -cert-file "$CERT_FILE" -key-file "$KEY_FILE" 127.0.0.1 localhost
+mkcert -cert-file "$CERT_FILE" -key-file "$KEY_FILE" azurite localhost 127.0.0.1
 
-echo "==> 4. Adding mkcert root CA to active Python certifi bundle..."
 CA_ROOT="$(mkcert -CAROOT)/rootCA.pem"
-CERTIFI_BUNDLE="$(python3 -c 'import certifi; print(certifi.where())' 2>/dev/null || true)"
-
-if [[ -n "$CERTIFI_BUNDLE" && -f "$CERTIFI_BUNDLE" ]]; then
-    if ! grep -Fq "$(sed -n '2p' "$CA_ROOT")" "$CERTIFI_BUNDLE"; then
-        cat "$CA_ROOT" >> "$CERTIFI_BUNDLE"
-        echo "Added root CA to $CERTIFI_BUNDLE"
-    else
-        echo "Root CA already present in $CERTIFI_BUNDLE"
-    fi
-else
-    echo "Warning: certifi not found in active Python env. Export REQUESTS_CA_BUNDLE=\"$CA_ROOT\" manually."
+if [[ ! -f "$CA_ROOT" ]]; then
+    echo "Error: mkcert root CA not found at $CA_ROOT" >&2
+    exit 1
 fi
 
+echo "==> Copying mkcert root CA for the API container..."
+cp "$CA_ROOT" "$API_CA_FILE"
+
 echo ""
-echo "✅ Certificates ready:"
-echo "  Cert: $CERT_FILE"
-echo "  Key:  $KEY_FILE"
+echo "Certificates ready:"
+echo "  Azurite certificate: $CERT_FILE"
+echo "  Azurite private key: $KEY_FILE"
+echo "  API root CA:         $API_CA_FILE"
 echo ""
-echo "Start Azurite with:"
-echo "  azurite --oauth basic --cert $CERT_FILE --key $KEY_FILE --location ./Azurite"
+echo "Start the stack from $WEEK2_DIR with:"
+echo "  docker compose up --build"
