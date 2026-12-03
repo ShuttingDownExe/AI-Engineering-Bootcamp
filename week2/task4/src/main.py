@@ -21,6 +21,7 @@ from .models.requestModel import ChatRequest, AttachFilesRequest
 from .models.sessionModel import Session, Message
 
 from .services.extraction import extract_pages, chunk_pages
+from .services.devcreds import LocalMockCredential
 
 import os
 import uuid
@@ -46,12 +47,13 @@ load_dotenv(find_dotenv())
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
 LMSTUDIO_BASE_URL = os.getenv("LMSTUDIO_BASE_URL")
 API_KEY = os.getenv("API_KEY")
-MODEL = "google/gemma-4-e2b"
+MODEL = os.getenv("MODEL")
+AZURE_STORAGE_ACCOUNT_URL = os.getenv("AZURE_STORAGE_ACCOUNT_URL")
 
 
 client = AsyncOpenAI(
-    base_url=os.getenv("BASE_URL"),
-    api_key=os.getenv("API_KEY")
+    base_url=OPENAI_BASE_URL,
+    api_key=API_KEY
 )
 
 session_store : List[Session] = []
@@ -269,11 +271,8 @@ async def upload_file(
     suffix = Path(filename).suffix.lower()
 
     #---------------- Deprecated -----------------#
-    #final_path= UPLOAD_DIR / f"{file_id}{suffix}"
+    final_path= UPLOAD_DIR / f"{file_id}{suffix}"
     #---------------------------------------------#
-
-    blob_name = f"{file_id}{suffix}"
-    
 
 
     size = 0
