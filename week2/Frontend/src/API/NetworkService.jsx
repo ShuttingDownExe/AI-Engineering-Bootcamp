@@ -24,25 +24,48 @@ const postToSession = ({sessionId, prompt}) => {
     })
 }
 
-const uploadFile = async (file) => {
+const uploadFile = (file, onProgress = () => {}) => new Promise((resolve, reject) => {
     const filename = encodeURIComponent(file.name)
+    const request = new XMLHttpRequest()
 
-    const response = await fetch(
-        `${baseUrl}/uploads?filename=${filename}`,
-        {
-            method: 'POST',
-            headers: {
-                'Content-Type': file.type || 'application/octet-stream',
-            },
-            body: file
+    request.open('POST', `${baseUrl}/uploads?filename=${filename}`)
+    request.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+
+    request.upload.addEventListener('progress', event => {
+        if (event.lengthComputable) {
+            onProgress(Math.round((event.loaded / event.total) * 100))
         }
-    )
+    })
 
-    if (!response.ok){
-        throw new Error(`Upload failed: ${response.status}`)
+    request.addEventListener('load', () => {
+        let body
+        try {
+            body = JSON.parse(request.responseText)
+        } catch {
+            reject(new Error(`Upload failed: invalid response (${request.status})`))
+            return
+        }
+
+        if (request.status < 200 || request.status >= 300) {
+            reject(new Error(body.detail || `Upload failed: ${request.status}`))
+            return
+        }
+
+        resolve(body)
+    })
+    request.addEventListener('error', () => reject(new Error('Upload network error')))
+    request.addEventListener('abort', () => reject(new Error('Upload was cancelled')))
+
+    request.send(file)
+})
+
+const getUpload = async (fileId) => {
+    const response = await fetch(`${baseUrl}/uploads/${fileId}`)
+    const body = await response.json()
+    if (!response.ok) {
+        throw new Error(body.detail || `Could not get upload status: ${response.status}`)
     }
-
-    return response.json()
+    return body
 }
 
 const attachFiles = async (sessionId, fileIds) => {
@@ -57,5 +80,6 @@ export default {
     getSession: getSession,
     postToSession: postToSession,
     uploadFile: uploadFile,
+    getUpload: getUpload,
     attachFiles: attachFiles
 }
