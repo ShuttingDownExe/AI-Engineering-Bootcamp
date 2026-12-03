@@ -7,7 +7,6 @@ from azure.storage.blob import ContentSettings
 from azure.storage.blob.aio import BlobServiceClient
 from starlette.concurrency import run_in_threadpool
 import aiofiles
-import httpx2
 
 from openai import AsyncOpenAI
 
@@ -27,7 +26,6 @@ import os
 import uuid
 from datetime import datetime
 import json
-import asyncio
 import re
 import logging
 
@@ -47,7 +45,6 @@ app.add_middleware(
 load_dotenv(find_dotenv())
 
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
-LMSTUDIO_BASE_URL = os.getenv("LMSTUDIO_BASE_URL")
 API_KEY = os.getenv("API_KEY")
 MODEL = os.getenv("MODEL")
 AZURE_STORAGE_ACCOUNT_URL = os.getenv("AZURE_STORAGE_ACCOUNT_URL")
@@ -61,7 +58,8 @@ client = AsyncOpenAI(
 def get_blob_service_client() -> BlobServiceClient:
     return BlobServiceClient(
         account_url=AZURE_STORAGE_ACCOUNT_URL,
-        credential=LocalMockCredential()
+        credential=LocalMockCredential(),
+        connection_verify=os.getenv("AZURE_STORAGE_CA_BUNDLE", True),
     )
 
 blob_service_client = get_blob_service_client()
@@ -139,38 +137,26 @@ Write a concise title for this conversation.
 Use 3 to 6 words. Return only the title, without quotation marks.
 """
 
-async def generate_title(session: Session, first_prompt: str):
+async def generate_title(session: Session, first_prompt: str) -> str | None:
     try:
-        async with httpx2.AsyncClient(timeout=60.0) as http:
-            response = await http.post(
-                LMSTUDIO_BASE_URL,
-                headers={
-                    "Authorization": f"Bearer {API_KEY}"
-                },
-                json={
-                    "model": MODEL,
-                    "system_prompt": __SESSION_NAME_PROMPT,
-                    "input": first_prompt,
-                    "reasoning": "off",
-                    "stream": False,
-                    "store": False,
-                    "max_output_tokens": 64,
-                }
-            )
-            response.raise_for_status()
+        response = await client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": __SESSION_NAME_PROMPT},
+                {"role": "user", "content": first_prompt},
+            ],
+            stream=False,
+            max_tokens=512,
+            temperature=0,
+        )
 
-        result = response.json()
-
-        title = "".join(
-            item["content"]
-            for item in result["output"]
-            if item["type"] == "message"
-        ).strip()
-
-        if title:
-            session.name = title
+        title = response.choices[0].message.content
+        if title and title.strip():
+            session.name = title.strip()
+            return session.name
     except Exception as e:
         print(f"TITLE GENERATION ERROR: {e.__class__.__name__}: {e}")
+    return None
 
 async def search_chunks(
     session_id: uuid.UUID,
@@ -203,15 +189,13 @@ You are a helpful assistant that answers questions. You may or may not be provid
 
 
 async def llm_stream_chunk(session: Session):
-    title_task = None
-
     if len(session.messages) == 1:
-        title_task = asyncio.create_task(
-            generate_title(
-                session=session,
-                first_prompt=session.messages[0].content,
-            )
+        title = await generate_title(
+            session=session,
+            first_prompt=session.messages[0].content,
         )
+        if title:
+            yield f"data: {json.dumps({'type': 'title', 'text': title})}\n\n"
 
     question = session.messages[-1].content
     relevant_chunks = await search_chunks(session_id=session.id, question=question)
@@ -222,81 +206,60 @@ async def llm_stream_chunk(session: Session):
         for chunk in relevant_chunks
     )
 
-    try:
-        history = [
-            {
-                "role": "system",
-                "content": (
-                    __SYSTEM_PROMPT+
-                    f"Document Excerpts: {document_context}"+
-                    f"Tool Outputs: "+
-                    f"Web Search Results: "
-                )
-            },
-            *[
-                {"role": message.persona, "content": message.content}
-                for message in session.messages
-            ]
+    history = [
+        {
+            "role": "system",
+            "content": (
+                __SYSTEM_PROMPT+
+                f"Document Excerpts: {document_context}"+
+                f"Tool Outputs: "+
+                f"Web Search Results: "
+            )
+        },
+        *[
+            {"role": message.persona, "content": message.content}
+            for message in session.messages
         ]
+    ]
 
-        stream = await client.chat.completions.create(
-            model=MODEL,
-            messages=history,
-            stream=True,
-        )
+    stream = await client.chat.completions.create(
+        model=MODEL,
+        messages=history,
+        stream=True,
+    )
 
-        response_parts = []
-        reasoning_parts = []
+    response_parts = []
+    reasoning_parts = []
 
-        async for chunk in stream:
-            # Check without blocking answer generation.
-            if title_task is not None and title_task.done():
-                await title_task
-                yield (
-                    f"data: {json.dumps({'type': 'title', 'text': session.name})}\n\n"
-                )
-                title_task = None
+    async for chunk in stream:
+        if not chunk.choices:
+            continue
 
-            if not chunk.choices:
-                continue
+        delta = chunk.choices[0].delta.model_dump(exclude_none=True)
 
-            delta = chunk.choices[0].delta.model_dump(exclude_none=True)
-
-            reasoning = delta.get("reasoning_content")
-            if reasoning:
-                reasoning_parts.append(reasoning)
-                yield (
-                    f"data: {json.dumps({'type': 'reasoning', 'text': reasoning})}\n\n"
-                )
-
-            content = delta.get("content")
-            if content:
-                response_parts.append(content)
-                yield (
-                    f"data: {json.dumps({'type': 'answer', 'text': content})}\n\n"
-                )
-
-        # Save the answer before waiting for any unfinished title.
-        session.messages.append(
-            Message(
-                persona="assistant",
-                content="".join(response_parts),
-                reasoning="".join(reasoning_parts),
-                time=datetime.now(),
-            )
-        )
-
-        # Handle a title that finishes after the answer.
-        if title_task is not None:
-            await title_task
+        reasoning = delta.get("reasoning_content")
+        if reasoning:
+            reasoning_parts.append(reasoning)
             yield (
-                f"data: {json.dumps({'type': 'title', 'text': session.name})}\n\n"
+                f"data: {json.dumps({'type': 'reasoning', 'text': reasoning})}\n\n"
             )
 
-    finally:
-        if title_task is not None and not title_task.done():
-            title_task.cancel()
-            await asyncio.gather(title_task, return_exceptions=True)
+        content = delta.get("content")
+        if content:
+            response_parts.append(content)
+            yield (
+                f"data: {json.dumps({'type': 'answer', 'text': content})}\n\n"
+            )
+
+    session.messages.append(
+        Message(
+            persona="assistant",
+            content="".join(response_parts),
+            reasoning="".join(reasoning_parts),
+            time=datetime.now(),
+        )
+    )
+
  
 
 @app.post("/session/{session_id}/chat")
@@ -375,6 +338,7 @@ async def upload_file(
             overwrite=True,
             content_settings=ContentSettings(content_type=content_type),
         )
+
     except Exception as error:
         metadata["status"] = "failed"
         await run_in_threadpool(temp_path.unlink, missing_ok=True)

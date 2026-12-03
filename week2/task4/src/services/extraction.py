@@ -2,11 +2,6 @@ import os
 import re
 from pathlib import Path
 from pypdf import PdfReader
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
-from azure.storage.blob import ContentSettings
-from azure.storage.blob.aio import BlobServiceClient
-
-from io import BytesIO
 
 uploads_path = Path(__file__).parent.parent / "uploads"
 

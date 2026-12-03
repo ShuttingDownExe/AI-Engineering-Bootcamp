@@ -34,3 +34,5 @@ uploads/
 
 # HTTP Test files
 *.rest
+
+*.pem
