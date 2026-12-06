@@ -3,10 +3,7 @@ from fastapi import BackgroundTasks
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Request, Query
-from azure.storage.blob import ContentSettings
 from azure.storage.blob.aio import BlobServiceClient
-from starlette.concurrency import run_in_threadpool
-import aiofiles
 
 from openai import AsyncOpenAI
 
@@ -19,19 +16,16 @@ from pathlib import Path
 from .models.requestModel import ChatRequest, AttachFilesRequest
 from .models.sessionModel import Session, Message
 
-from .services.extraction import extract_pages, chunk_pages
-from .services.devcreds import LocalMockCredential
+from .services.upload import process_uploaded_file, public_upload
+from .services.upload import upload_file as upload_service
 
 import os
 import uuid
 from datetime import datetime
 import json
 import re
-import logging
 
 MAX_FILE_SIZE = 75 * 1024 * 1024
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 STORAGE_CONTAINER = "temp-storage"
 
 app = FastAPI()
@@ -47,7 +41,7 @@ load_dotenv(find_dotenv())
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
 API_KEY = os.getenv("API_KEY")
 MODEL = os.getenv("MODEL")
-AZURE_STORAGE_ACCOUNT_URL = os.getenv("AZURE_STORAGE_ACCOUNT_URL")
+AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
 
 
 client = AsyncOpenAI(
@@ -56,59 +50,16 @@ client = AsyncOpenAI(
 )
 
 def get_blob_service_client() -> BlobServiceClient:
-    return BlobServiceClient(
-        account_url=AZURE_STORAGE_ACCOUNT_URL,
-        credential=LocalMockCredential(),
-        connection_verify=os.getenv("AZURE_STORAGE_CA_BUNDLE", True),
-    )
+    if not AZURE_STORAGE_CONNECTION_STRING:
+        raise RuntimeError("AZURE_STORAGE_CONNECTION_STRING must be set")
+
+    return BlobServiceClient.from_connection_string(AZURE_STORAGE_CONNECTION_STRING)
 
 blob_service_client = get_blob_service_client()
 
 session_store : List[Session] = []
 session_files: dict[uuid.UUID, list[uuid.UUID]] = {}
 uploads: dict[uuid.UUID, dict] = {}
-
-
-class UploadTooLargeError(Exception):
-    pass
-
-
-logger = logging.getLogger(__name__)
-
-
-async def process_uploaded_file(file_id: uuid.UUID, temp_path: Path) -> None:
-    metadata = uploads[file_id]
-
-    try:
-        pages = await run_in_threadpool(extract_pages, file_path=temp_path)
-        chunks = await run_in_threadpool(chunk_pages, pages=pages)
-        stored_chunks = [
-            {
-                **chunk,
-                "file_id": str(file_id),
-                "filename": metadata["filename"],
-            }
-            for chunk in chunks
-        ]
-
-        container_client = blob_service_client.get_container_client(STORAGE_CONTAINER)
-        chunks_blob_client = container_client.get_blob_client(
-            metadata["chunks_blob_name"]
-        )
-        await chunks_blob_client.upload_blob(
-            json.dumps(stored_chunks, ensure_ascii=False).encode("utf-8"),
-            overwrite=True,
-            content_settings=ContentSettings(content_type="application/json"),
-        )
-
-        metadata["chunk_count"] = len(stored_chunks)
-        metadata["status"] = "ready"
-    except Exception as error:
-        metadata["status"] = "failed"
-        metadata["error"] = str(error)
-        logger.exception("Failed to process uploaded file %s", file_id)
-    finally:
-        await run_in_threadpool(temp_path.unlink, missing_ok=True)
 
 
 @app.post("/session")
@@ -290,73 +241,16 @@ async def get_chat(session_id: uuid.UUID) -> List[Message]:
 @app.post("/uploads")
 async def upload_file(
     request: Request,
-    background_tasks: BackgroundTasks,
-    filename: str = Query(min_length=1, max_length=255)
+    filename: str = Query(min_length=5, max_length=255),
 ):
-    if Path(filename).suffix.lower() != ".pdf":
-        raise HTTPException(status_code=415, detail="Only PDF uploads are supported")
-
-    content_length = request.headers.get("content-length")
-    if content_length is not None and content_length.isdigit():
-        if int(content_length) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File exceeds the upload size limit")
-
-    file_id = uuid.uuid4()
-    temp_path = UPLOAD_DIR / f"{file_id}.part"
-    blob_name = f"{file_id}.pdf"
-    chunks_blob_name = f"chunks/{file_id}.json"
-    container_client = blob_service_client.get_container_client(STORAGE_CONTAINER)
-    blob_client = container_client.get_blob_client(blob_name)
-    content_type = request.headers.get("content-type", "application/octet-stream")
-    size_bytes = 0
-
-    metadata = {
-        "id": file_id,
-        "filename": filename,
-        "size": 0,
-        "content-type": content_type,
-        "session_id": None,
-        "status": "uploading",
-        "blob_name": blob_name,
-        "chunks_blob_name": chunks_blob_name,
-    }
-    uploads[file_id] = metadata
-
-    async def request_stream():
-        nonlocal size_bytes
-        async with aiofiles.open(temp_path, "wb") as local_file:
-            async for chunk in request.stream():
-                size_bytes += len(chunk)
-                if size_bytes > MAX_FILE_SIZE:
-                    raise UploadTooLargeError
-                await local_file.write(chunk)
-                yield chunk
-
-    try:
-        await blob_client.upload_blob(
-            request_stream(),
-            overwrite=True,
-            content_settings=ContentSettings(content_type=content_type),
-        )
-
-    except Exception as error:
-        metadata["status"] = "failed"
-        await run_in_threadpool(temp_path.unlink, missing_ok=True)
-        if isinstance(error, UploadTooLargeError) or size_bytes > MAX_FILE_SIZE:
-            metadata["status"] = "failed"
-            raise HTTPException(
-                status_code=413,
-                detail="File exceeds the upload size limit",
-            ) from error
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to upload file to Azure Blob Storage: {error}",
-        ) from error
-
-    metadata["size"] = size_bytes
-    metadata["status"] = "processing"
-    background_tasks.add_task(process_uploaded_file, file_id, temp_path)
-    return metadata
+    metadata = await upload_service(
+        request=request,
+        blob_service_client=blob_service_client,
+        uploads=uploads,
+        MAX_FILE_SIZE=MAX_FILE_SIZE,
+        filename=filename,
+    )
+    return public_upload(metadata)
 
 @app.get("/uploads/{file_id}")
 async def get_upload(file_id: uuid.UUID):
@@ -364,11 +258,12 @@ async def get_upload(file_id: uuid.UUID):
     if upload is None:
         raise HTTPException(status_code=404, detail="UPLOAD_NOT_FOUND")
 
-    return upload
+    return public_upload(upload)
 
 @app.post("/session/{session_id}/files")
 async def attach_files(
     session_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     request: AttachFilesRequest
 ):
     session = next(
@@ -383,7 +278,7 @@ async def attach_files(
         if upload is None:
             raise HTTPException(status_code=404, detail="UPLOAD_NOT_FOUND")
 
-        if upload["status"] != "ready":
+        if upload["status"] != "uploaded":
             raise HTTPException(status_code=409, detail="UPLOAD_NOT_READY")
 
         if upload["session_id"] not in (None, session_id):
@@ -391,9 +286,17 @@ async def attach_files(
 
     for file_id in request.file_ids:
         uploads[file_id]["session_id"] = session_id
+        uploads[file_id]["status"] = "processing"
         attached_files = session_files.setdefault(session_id, [])
         if file_id not in attached_files:
             attached_files.append(file_id)
+        background_tasks.add_task(
+            process_uploaded_file,
+            file_id,
+            Path(uploads[file_id]["temp_path"]),
+            uploads,
+            blob_service_client,
+        )
 
     return {"attached": request.file_ids}
 

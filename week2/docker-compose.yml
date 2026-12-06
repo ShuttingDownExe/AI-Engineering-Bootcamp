@@ -10,8 +10,7 @@ services:
         azurite --loose --blobHost 0.0.0.0 --blobPort 10000 \
         --queueHost 0.0.0.0 --queuePort 10001 \
         --tableHost 0.0.0.0 --tablePort 10002 \
-        --location /data \
-        --oauth basic --cert /certs/cert.pem --key /certs/key.pem &
+        --location /data &
         PID=$$!
         node /init-azurite.js
         wait $$PID
@@ -20,7 +19,6 @@ services:
       - "10001:10001"
       - "10002:10002"
     volumes:
-      - ./Azurite/certs:/certs:ro
       - ./Azurite/init-azurite.js:/init-azurite.js:ro
 
   web:
@@ -33,19 +31,25 @@ services:
 
   api:
     build: ./task4/
+    #build: ./task5/
+    #build: ./task6/
     ports:
       - "8000:8000"
     volumes:
-      - ./task4/rootCA.pem:/certs/rootCA.pem:ro
       - ./task4/src:/app/src
     environment:
       API_KEY: "NOT REQUIRED LMAO"
-      AZURE_STORAGE_ACCOUNT_URL: "https://azurite:10000/devstoreaccount1"
-      AZURE_STORAGE_CA_BUNDLE: "/certs/rootCA.pem"
+      AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
     models:
       llm:
         endpoint_var: OPENAI_BASE_URL
         model_var: MODEL
+  
+  vector-store:
+    image: chromadb/chroma
+    ports:
+      - "8001:8000"
+
 
 volumes:
   frontend_node_modules:

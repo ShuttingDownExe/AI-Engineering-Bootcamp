@@ -1,35 +1,53 @@
-const https = require("https");
+const http = require("http");
+const crypto = require("crypto");
 
 const account = "devstoreaccount1";
+const accountKey =
+  "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+const apiVersion = "2020-04-08";
 const containers = ["temp-storage"];
 
-function createMockJwt() {
-  const b64url = (obj) =>
-    Buffer.from(JSON.stringify(obj)).toString("base64url");
-  const now = Math.floor(Date.now() / 1000);
-  const header = { alg: "none", typ: "JWT" };
-  const payload = {
-    aud: "https://storage.azure.com",
-    iss: "https://sts.windows.net/00000000-0000-0000-0000-000000000000/",
-    iat: now,
-    nbf: now,
-    exp: now + 3600,
-  };
-  return `${b64url(header)}.${b64url(payload)}.`;
+function createAuthorizationHeader(containerName, date) {
+  const canonicalizedHeaders =
+    `x-ms-date:${date}\n` + `x-ms-version:${apiVersion}\n`;
+  const canonicalizedResource =
+    `/${account}/${account}/${containerName}\nrestype:container`;
+  const stringToSign = [
+    "PUT",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    canonicalizedHeaders + canonicalizedResource,
+  ].join("\n");
+  const signature = crypto
+    .createHmac("sha256", Buffer.from(accountKey, "base64"))
+    .update(stringToSign, "utf8")
+    .digest("base64");
+
+  return `SharedKey ${account}:${signature}`;
 }
 
 function createContainer(name) {
-  const req = https.request(
+  const date = new Date().toUTCString();
+  const req = http.request(
     {
       hostname: "127.0.0.1",
       port: 10000,
       path: `/${account}/${name}?restype=container`,
       method: "PUT",
-      rejectUnauthorized: false,
       headers: {
         "Content-Length": 0,
-        "x-ms-version": "2020-04-08",
-        Authorization: `Bearer ${createMockJwt()}`,
+        "x-ms-date": date,
+        "x-ms-version": apiVersion,
+        Authorization: createAuthorizationHeader(name, date),
       },
     },
     (res) => {

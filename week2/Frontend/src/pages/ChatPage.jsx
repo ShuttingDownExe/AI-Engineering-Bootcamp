@@ -6,6 +6,13 @@ import NetworkService from '../API/NetworkService';
 
 import { useNavigate } from 'react-router';
 
+const uploadStatusLabels = {
+  uploading: 'Uploading',
+  uploaded: 'Ready to attach',
+  processing: 'Processing',
+  failed: 'Failed',
+}
+
 const ChatPage = ({sessionId}) => {
   const [sessionsList, setSessionsList] = useState([])
   const [prompt, setPrompt] = useState('')
@@ -65,6 +72,17 @@ const ChatPage = ({sessionId}) => {
     navigate(`/chat/${id}`)
   }
 
+  const waitForUploadReady = async (fileId) => {
+    let uploadStatus = await NetworkService.getUpload(fileId)
+
+    while (uploadStatus.status === 'processing') {
+      await new Promise(resolve => setTimeout(resolve, 1000))
+      uploadStatus = await NetworkService.getUpload(fileId)
+    }
+
+    return uploadStatus
+  }
+
   const sendPrompt = async () => {
     if (!prompt.trim() || isLoading) return
 
@@ -117,6 +135,46 @@ const ChatPage = ({sessionId}) => {
 
         if (fileIds.length > 0){
           await NetworkService.attachFiles(activeSessionId, fileIds)
+
+          setUploads(previous => previous.map(upload =>
+            fileIds.includes(upload.fileId)
+              ? {...upload, status: 'processing'}
+              : upload
+          ))
+
+          const processingResults = await Promise.all(fileIds.map(async fileId => {
+            try {
+              const uploadStatus = await waitForUploadReady(fileId)
+              return {fileId, uploadStatus}
+            } catch (error) {
+              return {fileId, error: error.message}
+            }
+          }))
+
+          setUploads(previous => previous.map(upload => {
+            const result = processingResults.find(item => item.fileId === upload.fileId)
+            if (!result) return upload
+            if (result.error) {
+              return {...upload, status: 'failed', error: result.error}
+            }
+            return {
+              ...upload,
+              status: result.uploadStatus.status,
+              error: result.uploadStatus.error,
+            }
+          }))
+
+          const failedUpload = processingResults.find(result =>
+            result.error || result.uploadStatus.status !== 'ready'
+          )
+          if (failedUpload) {
+            throw new Error(
+              failedUpload.error ||
+              failedUpload.uploadStatus.error ||
+              'File processing failed'
+            )
+          }
+
           setUploads(previous => previous.filter(upload => !fileIds.includes(upload.fileId)))
         }
 
@@ -220,27 +278,15 @@ const ChatPage = ({sessionId}) => {
             )
           })
 
+          if (uploaded.status !== 'uploaded') {
+            throw new Error(uploaded.error || 'File upload did not complete')
+          }
+
           setUploads(previous =>
             previous.map(item =>
               item.localId === localId
-                ? {...item, status: 'processing', progress: 100, fileId: uploaded.id}
+                ? {...item, status: 'uploaded', progress: 100, fileId: uploaded.id}
                 : item
-            )
-          )
-
-          let uploadStatus = uploaded
-          while (['uploading', 'processing'].includes(uploadStatus.status)) {
-            await new Promise(resolve => setTimeout(resolve, 1000))
-            uploadStatus = await NetworkService.getUpload(uploaded.id)
-          }
-
-          if (uploadStatus.status !== 'ready') {
-            throw new Error(uploadStatus.error || 'File processing failed')
-          }
-
-          setUploads(previous =>
-            previous.map(item =>
-              item.localId === localId ? {...item, status: 'uploaded'} : item
             )
           )
         } catch (error) {
@@ -278,16 +324,56 @@ const ChatPage = ({sessionId}) => {
           {error && <p role='alert'>{error}</p>}
         </div>
 
-        {
-          uploads.map(upload => (
-            <div key={upload.localId}>
-              {upload.name}: {upload.status}
-              {upload.status === 'uploading' && ` (${upload.progress}%)`}
-              {upload.error && `- ${upload.error}`}
+        {uploads.length > 0 && (
+          <section className="upload-list" aria-label="Uploaded files">
+            <div className="upload-list-heading">
+              <span>Files</span>
+              <span className="upload-list-count">{uploads.length}</span>
             </div>
-          ))
+            <ul className="upload-list-items">
+              {uploads.map(upload => {
+                const progress = Math.min(100, Math.max(0, Number(upload.progress) || 0))
 
-        }
+                return (
+                  <li className="upload-item" key={upload.localId}>
+                    <span className="upload-file-icon" aria-hidden="true">PDF</span>
+                    <div className="upload-file-info">
+                      <span className="upload-file-name" title={upload.name}>
+                        {upload.name}
+                      </span>
+                      {upload.status === 'uploading' && (
+                        <div
+                          className="upload-progress"
+                          role="progressbar"
+                          aria-label={`Uploading ${upload.name}`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={progress}
+                        >
+                          <span
+                            className="upload-progress-fill"
+                            style={{width: `${progress}%`}}
+                          />
+                        </div>
+                      )}
+                      {upload.error && (
+                        <span className="upload-error">{upload.error}</span>
+                      )}
+                    </div>
+                    <span
+                      className={`upload-status upload-status-${upload.status}`}
+                      role="status"
+                    >
+                      <span className="upload-status-dot" aria-hidden="true" />
+                      {uploadStatusLabels[upload.status] || upload.status}
+                      {upload.status === 'uploading' && ` ${progress}%`}
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
+        )}
 
         <div className='chat-composer'>
           <PromptDropZone onFilesDropped={uploadFiles}>
