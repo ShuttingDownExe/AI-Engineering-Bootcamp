@@ -30,35 +30,48 @@ services:
       - "5173:5173"
 
   api:
-    build: ./task4/
-    #build: ./task5/
+    #build: ./task4/
+    build: ./task5/
     #build: ./task6/
     ports:
       - "8000:8000"
     volumes:
-      - ./task4/src:/app/src
+      #- ./task4/src:/app/src
+      - ./task5/src:/app/src
+      #- ./task6/src:/app/src
     environment:
       API_KEY: "NOT REQUIRED LMAO"
       AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;"
+      CHROMA_HOST: vector-store
+      CHROMA_PORT: "8000"
     models:
       llm:
         endpoint_var: OPENAI_BASE_URL
         model_var: MODEL
+      embedder:
+        endpoint_var: EMBEDDING_BASE_URL
+        model_var: EMBEDDING_MODEL
   
   vector-store:
     image: chromadb/chroma
     ports:
       - "8001:8000"
-
+    volumes:
+      - ./chroma-config.yaml:/config.yaml:ro
+      - chroma_data:/data
 
 volumes:
   frontend_node_modules:
+  chroma_data:
   
 models:
   llm:
     model: ai/gemma4:latest
-    context_size: 4096
-#  embedding-model:
-#    model: Something
+    context_size: 6144
+  embedder:
+    model: hf.co/second-state/All-MiniLM-L6-v2-Embedding-GGUF
+    context_size: 2048
+    runtime_flags:
+      - "--embeddings"
 
       
