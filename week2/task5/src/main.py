@@ -120,7 +120,7 @@ async def generate_title(session: Session, first_prompt: str) -> str | None:
                 {"role": "user", "content": first_prompt},
             ],
             stream=False,
-            max_tokens=512,
+            max_tokens=1024,
             temperature=0,
         )
 
